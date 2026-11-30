@@ -2,6 +2,11 @@ name: Stage 4.2A PostgreSQL 16 security validation
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - 'arena/747453d9-sultanix-business'
+    paths:
+      - '.github/workflows/stage-4-2a-postgres16.yml'
 
 permissions:
   contents: read

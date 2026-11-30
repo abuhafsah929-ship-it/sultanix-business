@@ -4,10 +4,50 @@ import { describe, expect, it } from 'vitest'
 const workflow = readFileSync(new URL('../.github/workflows/stage-4-2a-postgres16.yml', import.meta.url), 'utf8')
 const harness = readFileSync(new URL('./stage-4-2a-postgres16.mjs', import.meta.url), 'utf8')
 
+function hasNarrowPushTrigger(source) {
+  const lines = source.split(/\r?\n/)
+  const onStart = lines.findIndex((line) => line === 'on:')
+  if (onStart < 0) return false
+  let onEnd = onStart + 1
+  while (onEnd < lines.length && (lines[onEnd] === '' || /^\s/.test(lines[onEnd]))) onEnd += 1
+  const onLines = lines.slice(onStart + 1, onEnd)
+  const events = onLines
+    .filter((line) => /^  [A-Za-z_][A-Za-z0-9_-]*:\s*$/.test(line))
+    .map((line) => line.trim().replace(/:$/, ''))
+    .sort()
+  if (JSON.stringify(events) !== JSON.stringify(['push', 'workflow_dispatch'])) return false
+
+  const pushStart = onLines.findIndex((line) => line === '  push:')
+  if (pushStart < 0) return false
+  const pushEnd = onLines.findIndex((line, index) => index > pushStart && /^  [A-Za-z_][A-Za-z0-9_-]*:\s*$/.test(line))
+  const pushLines = onLines.slice(pushStart, pushEnd < 0 ? undefined : pushEnd)
+  while (pushLines.at(-1) === '') pushLines.pop()
+  return JSON.stringify(pushLines) === JSON.stringify([
+    '  push:',
+    '    branches:',
+    "      - 'arena/747453d9-sultanix-business'",
+    '    paths:',
+    "      - '.github/workflows/stage-4-2a-postgres16.yml'",
+  ])
+}
+
 describe('Stage 4.2A disposable PostgreSQL workflow contract', () => {
-  it('is manual-only, read-only, and pins every GitHub Action to a full commit SHA', () => {
-    expect(workflow).toMatch(/^on:\n  workflow_dispatch:\n/m)
-    expect(workflow).not.toMatch(/^  (push|pull_request|schedule):/m)
+  it('accepts manual dispatch plus only the exact feature-branch/workflow-file push trigger', () => {
+    expect(hasNarrowPushTrigger(workflow)).toBe(true)
+  })
+
+  it.each([
+    ['another branch', workflow.replace("      - 'arena/747453d9-sultanix-business'", "      - 'arena/747453d9-sultanix-business'\n      - 'main'")],
+    ['a wildcard branch', workflow.replace("      - 'arena/747453d9-sultanix-business'", "      - '**'")],
+    ['another path', workflow.replace("      - '.github/workflows/stage-4-2a-postgres16.yml'", "      - '.github/workflows/stage-4-2a-postgres16.yml'\n      - '**'")],
+    ['a wildcard path', workflow.replace("      - '.github/workflows/stage-4-2a-postgres16.yml'", "      - '.github/workflows/**'")],
+    ['an additional push filter', workflow.replace('    paths:\n', '    paths:\n').replace("      - '.github/workflows/stage-4-2a-postgres16.yml'", "      - '.github/workflows/stage-4-2a-postgres16.yml'\n    tags:\n      - 'v*'")],
+    ['an extra automatic event', workflow.replace('  push:\n', '  pull_request:\n  push:\n')],
+  ])('rejects broader trigger configuration (%s)', (_label, changedWorkflow) => {
+    expect(hasNarrowPushTrigger(changedWorkflow)).toBe(false)
+  })
+
+  it('keeps permissions read-only and pins every GitHub Action to a full commit SHA', () => {
     expect(workflow).toMatch(/^permissions:\n  contents: read\n/m)
     expect(workflow).not.toMatch(/secrets\./i)
     const uses = [...workflow.matchAll(/^\s+uses:\s+([^\s]+)\s*$/gm)].map((match) => match[1])
