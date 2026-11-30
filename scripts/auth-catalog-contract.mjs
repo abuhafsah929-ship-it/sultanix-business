@@ -218,6 +218,35 @@ export function assertRuntimeMembershipPath(rows, allowedRole, label, serverVers
   }
 }
 
+/** Validate the one direct migration membership and its exact approved closure. */
+export function assertMigrationLoginMembershipPaths(rows, migrationLogin) {
+  const expectedPaths = [
+    `${migrationLogin} -> sultanix_migrator|sultanix_migrator`,
+    `${migrationLogin} -> sultanix_migrator -> sultanix_context_owner|sultanix_context_owner`,
+  ].sort()
+  if (!Array.isArray(rows)) {
+    throw new Error('Migration LOGIN membership path catalog is incomplete.')
+  }
+  if (rows.length !== expectedPaths.length) {
+    throw new Error('Migration LOGIN must have exactly the direct migrator membership and approved transitive context-owner path.')
+  }
+  if (rows.some((row) => typeof row.membership_path !== 'string'
+    || typeof row.reachable_role !== 'string'
+    || typeof row.inherit_path !== 'boolean'
+    || typeof row.set_path !== 'boolean'
+    || typeof row.admin_path !== 'boolean')) {
+    throw new Error('Migration LOGIN membership path catalog is incomplete.')
+  }
+
+  const actualPaths = rows.map((row) => `${row.membership_path}|${row.reachable_role}`).sort()
+  if (JSON.stringify(actualPaths) !== JSON.stringify(expectedPaths)) {
+    throw new Error('Migration LOGIN must have exactly the direct migrator membership and approved transitive context-owner path.')
+  }
+  if (rows.some((row) => row.inherit_path !== false || row.set_path !== true || row.admin_path !== false)) {
+    throw new Error('Migration LOGIN paths must be NOINHERIT, SET-eligible, and non-admin.')
+  }
+}
+
 export function assertNoRoleMembershipPaths(rows, label) {
   if (!Array.isArray(rows) || rows.length !== 0) {
     throw new Error(`${label} group must not be a member of another role.`)

@@ -8,6 +8,7 @@ import {
   assertAuthRelationInventory,
   assertAuthTypeInventory,
   assertIncomingRoleMemberships,
+  assertMigrationLoginMembershipPaths,
   assertNoUnexpectedAuthObjects,
   assertNoRoleMembershipPaths,
   assertRestrictedRoleAttributes,
@@ -116,7 +117,7 @@ describe('auth PostgreSQL catalog contract helpers', () => {
       .toThrow(/unsafe/)
   })
 
-  it('rejects unsafe context-owner inheritance and every indirect migration membership path', () => {
+  it('rejects unsafe context-owner inheritance and invalid runtime membership paths', () => {
     const safeRole = {
       rolcanlogin: false, rolsuper: false, rolbypassrls: false,
       rolcreaterole: false, rolcreatedb: false, rolreplication: false, rolinherit: false,
@@ -144,6 +145,44 @@ describe('auth PostgreSQL catalog contract helpers', () => {
     }], 'sultanix_auth_app', 'auth', 150000)).not.toThrow()
     expect(() => assertNoRoleMembershipPaths([{ reachable_role: 'sultanix_context_owner' }], 'sultanix_app'))
       .toThrow(/must not be a member/)
+  })
+
+  it('accepts only the direct migration LOGIN-to-migrator edge and its expected transitive owner closure', () => {
+    const login = 'sultanix_stage42a_migration_login'
+    const paths = [
+      {
+        reachable_role: 'sultanix_migrator',
+        membership_path: `${login} -> sultanix_migrator`,
+        inherit_path: false,
+        set_path: true,
+        admin_path: false,
+      },
+      {
+        reachable_role: 'sultanix_context_owner',
+        membership_path: `${login} -> sultanix_migrator -> sultanix_context_owner`,
+        inherit_path: false,
+        set_path: true,
+        admin_path: false,
+      },
+    ]
+    expect(() => assertMigrationLoginMembershipPaths(paths, login)).not.toThrow()
+
+    expect(() => assertMigrationLoginMembershipPaths([...paths, {
+      reachable_role: 'synthetic_unapproved_role',
+      membership_path: `${login} -> synthetic_unapproved_role`,
+      inherit_path: false,
+      set_path: true,
+      admin_path: false,
+    }], login)).toThrow(/exactly the direct migrator membership/)
+    expect(() => assertMigrationLoginMembershipPaths(paths.map((path) =>
+      path.reachable_role === 'sultanix_migrator' ? { ...path, inherit_path: true } : path,
+    ), login)).toThrow(/NOINHERIT/)
+    expect(() => assertMigrationLoginMembershipPaths(paths.map((path) =>
+      path.reachable_role === 'sultanix_migrator' ? { ...path, set_path: false } : path,
+    ), login)).toThrow(/SET-eligible/)
+    expect(() => assertMigrationLoginMembershipPaths(paths.map((path) =>
+      path.reachable_role === 'sultanix_migrator' ? { ...path, admin_path: true } : path,
+    ), login)).toThrow(/non-admin/)
   })
 
   it('rejects unexpected incoming members and unsafe membership-edge options', () => {

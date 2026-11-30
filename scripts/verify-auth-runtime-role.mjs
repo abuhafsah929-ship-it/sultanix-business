@@ -7,6 +7,7 @@ import {
   assertAuthTypeInventory,
   assertNoUnexpectedAuthObjects,
   assertIncomingRoleMemberships,
+  assertMigrationLoginMembershipPaths,
   assertNoRoleMembershipPaths,
   assertRestrictedRoleAttributes,
   assertRuntimeMembershipPath,
@@ -236,13 +237,7 @@ try {
     membershipsFor('sultanix_context_owner'),
     membershipsFor(migrationLoginMembers[0].member_role),
   ])
-  if (migrationLoginPaths.length !== 1
-    || migrationLoginPaths[0].reachable_role !== 'sultanix_migrator'
-    || migrationLoginPaths[0].admin_path !== false
-    || migrationLoginPaths[0].inherit_path !== false
-    || !migrationLoginPaths[0].set_path) {
-    throw new Error('The sole migration LOGIN must have only a NOINHERIT, SET-eligible, non-admin path to sultanix_migrator.')
-  }
+  assertMigrationLoginMembershipPaths(migrationLoginPaths, migrationLoginMembers[0].member_role)
   assertNoRoleMembershipPaths(authGroupPaths, 'sultanix_auth_app')
   assertNoRoleMembershipPaths(tenantGroupPaths, 'sultanix_app')
   assertNoRoleMembershipPaths(contextOwnerPaths, 'sultanix_context_owner')
