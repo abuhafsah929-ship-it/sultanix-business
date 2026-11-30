@@ -1,0 +1,13 @@
+# Dependencies and generated build output
+node_modules/
+dist/
+.output/
+.tanstack/
+coverage/
+
+# Local environment and editor artifacts
+.env
+.env.*
+!.env.example
+.DS_Store
+*.log

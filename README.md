@@ -1,1 +1,26 @@
-# sultanix-business.
+# SULTANIX Business
+
+A responsive, English-first foundation for a multi-business, multi-branch management SaaS by SULTANIX TECHNOLOGIES LTD.
+
+## Development
+
+- Node.js 22.12+ (the current setup uses Node 22) and npm
+- `npm install` — install dependencies
+- `npm run dev` — start the TanStack Start development server
+- `npm test` — run the automated unit tests
+- `npm run typecheck` — check TypeScript
+- `npm run build` — create a production build
+- `npm run db:generate` — generate a Drizzle SQL migration from the typed schema
+- `DATABASE_URL=... npm run db:migrate` — apply migrations to a reachable PostgreSQL database
+
+## Product foundation
+
+The application uses React, TypeScript, TanStack Start, Tailwind CSS v4, and a modular monolith layout. Business areas are registered independently under `src/modules/`; the initial navigation includes Sales, Inventory, Customers, Finance, Purchasing, Employees, Reports, and Settings. The dashboard is populated with clearly labelled synthetic sample figures in NGN (`en-NG` formatting).
+
+The server-side tenant foundation uses PostgreSQL migrations, composite tenant-aware foreign keys, short-lived signed tenant capabilities, per-operation row-level security, and forced RLS. Tests apply migrations to embedded PGlite with synthetic fixtures; no external database is configured. No authentication provider is selected or connected. See `src/server/README.md` for the HMAC threat model, runtime/migration role requirements, and remaining production verification gates.
+
+The layout is responsive, includes a web app manifest, and uses Sora-style display typography with Inter UI typography. The appearance control supports light and dark themes and stores the preference locally in the browser. The initial document baseline is English/LTR. Arabic/RTL direction mapping is prepared in `src/i18n/`, but translation, a locale switch, a service worker, and offline support are not implemented.
+
+## Deliberately not connected
+
+The business/branch controls are visual placeholders. Dashboard figures and order/product details are synthetic examples. Module routes explain that workflows are not active. There is no customer data, backend, PostgreSQL connection, authentication provider, payment integration, or production service configured. Server-side contracts and implementation notes live in `src/server/` for future, separately approved work.
