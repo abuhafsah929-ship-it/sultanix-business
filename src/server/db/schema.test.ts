@@ -1,4 +1,5 @@
 import { createHmac, randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { PGlite } from '@electric-sql/pglite'
 import { pgcrypto } from '@electric-sql/pglite/contrib/pgcrypto'
 import { drizzle } from 'drizzle-orm/pglite'
@@ -10,6 +11,11 @@ import type { IdentityVerifier, ProviderVerifiedIdentity } from '../architecture
 import { assertVerifiedIdentity } from '../security/identity-boundary'
 import * as identityBoundary from '../security/identity-boundary'
 import { withAuthorizedTenant } from '../security/tenant-access'
+import {
+  assertTenantPolicyCatalog,
+  assertTenantRelationSecurity,
+} from '../../../scripts/tenant-policy-contract.mjs'
+import { canonicalTenantFunctionAcl } from '../../../scripts/auth-catalog-contract.mjs'
 
 const ids = {
   userOwner: '10000000-0000-4000-8000-000000000001',
@@ -47,6 +53,10 @@ const signingKey = Buffer.from('synthetic-only-test-signing-secret-with-at-least
 const client = new PGlite({ extensions: { pgcrypto } })
 const db = drizzle(client)
 const migrationsFolder = resolve(process.cwd(), 'drizzle')
+const authMigrationSql = readFileSync(resolve(migrationsFolder, '0004_auth-isolated-storage.sql'), 'utf8')
+const authPostconditionStart = authMigrationSql.indexOf('DO $auth_postcondition$')
+const authPostconditionEnd = authMigrationSql.indexOf('$auth_postcondition$;', authPostconditionStart)
+const authPostcondition = authMigrationSql.slice(authPostconditionStart, authPostconditionEnd + '$auth_postcondition$;'.length)
 
 function signedProof(
   subject: string,
@@ -113,11 +123,24 @@ beforeAll(async () => {
   // Role creation is test-only. Production role lifecycle is an explicit DBA task.
   await client.exec(`
     CREATE ROLE sultanix_app NOLOGIN NOSUPERUSER NOBYPASSRLS;
-    CREATE ROLE sultanix_context_owner NOLOGIN NOSUPERUSER NOBYPASSRLS;
-    CREATE ROLE sultanix_migrator NOLOGIN NOSUPERUSER NOBYPASSRLS;
+    CREATE ROLE sultanix_auth_app NOLOGIN NOSUPERUSER NOBYPASSRLS;
+    CREATE ROLE sultanix_context_owner NOLOGIN NOINHERIT NOSUPERUSER NOBYPASSRLS;
+    CREATE ROLE sultanix_migrator NOLOGIN NOINHERIT NOSUPERUSER NOBYPASSRLS;
+    CREATE ROLE sultanix_auth_login LOGIN INHERIT NOSUPERUSER NOBYPASSRLS;
+    CREATE ROLE sultanix_tenant_login LOGIN INHERIT NOSUPERUSER NOBYPASSRLS;
+    GRANT sultanix_auth_app TO sultanix_auth_login WITH INHERIT TRUE, SET FALSE;
+    GRANT sultanix_app TO sultanix_tenant_login WITH INHERIT TRUE, SET FALSE;
+    GRANT sultanix_context_owner TO sultanix_migrator;
+    GRANT CREATE ON DATABASE postgres TO sultanix_migrator;
+    GRANT USAGE, CREATE ON SCHEMA public TO sultanix_migrator;
+    CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public;
   `)
+  // Migrations must execute as the non-login migration owner; the dedicated
+  // runner separately verifies the real restricted LOGIN that can assume it.
+  await client.exec('SET ROLE sultanix_migrator;')
   await migrate(db, { migrationsFolder })
   await migrate(db, { migrationsFolder })
+  await client.exec('RESET ROLE;')
   await client.query(
     `INSERT INTO sultanix.context_signing_keys (key_id, secret) VALUES ($1, $2)`,
     [signingKeyId, signingKey],
@@ -216,7 +239,7 @@ describe('PostgreSQL tenant foundation migrations and signed RLS', () => {
     const policies = await client.query<{ count: number }>(
       "SELECT count(*)::int AS count FROM pg_policies WHERE schemaname = 'public'",
     )
-    expect(migrationRows.rows[0]?.count).toBe(4)
+    expect(migrationRows.rows[0]?.count).toBe(5)
     expect(permissions.rows[0]?.count).toBe(19)
     expect(policies.rows[0]?.count).toBeGreaterThanOrEqual(40)
     const customerCommands = await client.query<{ cmd: string }>(`
@@ -233,9 +256,62 @@ describe('PostgreSQL tenant foundation migrations and signed RLS', () => {
     expect(auditCommands.rows.map((row) => row.cmd)).toEqual(['INSERT', 'SELECT'])
   })
 
+  it('verifies exact tenant table RLS flags and complete policy catalog after migrations', async () => {
+    const relations = await client.query<{
+      object_name: string; relkind: string; relrowsecurity: boolean; relforcerowsecurity: boolean;
+    }>(`
+      SELECT n.nspname || '.' || c.relname AS object_name, c.relkind::text AS relkind,
+        c.relrowsecurity, c.relforcerowsecurity
+      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname IN ('public', 'sultanix') AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+    `)
+    assertTenantRelationSecurity(relations.rows)
+    const policies = await client.query<{
+      schemaname: string; tablename: string; policyname: string; cmd: string;
+      roles: string[]; permissive: boolean; qual: string | null; with_check: string | null;
+    }>(`
+      SELECT schemaname, tablename, policyname, cmd, roles, permissive, qual, with_check
+      FROM pg_policies WHERE schemaname IN ('public', 'sultanix')
+    `)
+    assertTenantPolicyCatalog(policies.rows)
+  })
+
+  it('rolls back a failed migration 0004 catalog postcondition in the same transaction', async () => {
+    expect(authPostconditionStart).toBeGreaterThanOrEqual(0)
+    await client.exec('BEGIN; SET LOCAL ROLE sultanix_migrator; CREATE TABLE auth.rollback_probe(id integer);')
+    await expect(client.exec(authPostcondition)).rejects.toThrow(/exact relation\/index inventory/)
+    await client.exec('ROLLBACK;')
+    const rolledBack = await client.query<{ relation_name: string | null }>(`
+      SELECT to_regclass('auth.rollback_probe')::text AS relation_name
+    `)
+    expect(rolledBack.rows[0]?.relation_name).toBeNull()
+  })
+
+  it('rejects a non-unique replacement for an auth index intended to be unique', async () => {
+    await client.exec(`
+      BEGIN;
+      SET LOCAL ROLE sultanix_migrator;
+      DROP INDEX auth.auth_user_email_uidx;
+      CREATE INDEX auth_user_email_uidx ON auth."user" ("email");
+    `)
+    await expect(client.exec(authPostcondition)).rejects.toThrow(/unique-index inventory or table mappings/)
+    await client.exec('ROLLBACK;')
+    const restored = await client.query<{ is_unique: boolean }>(`
+      SELECT ix.indisunique AS is_unique
+      FROM pg_catalog.pg_index ix
+      JOIN pg_catalog.pg_class index_class ON index_class.oid = ix.indexrelid
+      JOIN pg_catalog.pg_namespace n ON n.oid = index_class.relnamespace
+      WHERE n.nspname = 'auth' AND index_class.relname = 'auth_user_email_uidx'
+    `)
+    expect(restored.rows[0]?.is_unique).toBe(true)
+  })
+
   it('uses non-login, non-superuser, non-BYPASSRLS runtime and context-owner roles with forced RLS', async () => {
-    const role = await client.query<{ rolname: string; rolsuper: boolean; rolbypassrls: boolean; rolcanlogin: boolean }>(`
-      SELECT rolname, rolsuper, rolbypassrls, rolcanlogin
+    const role = await client.query<{
+      rolname: string; rolsuper: boolean; rolbypassrls: boolean; rolcanlogin: boolean;
+      rolcreaterole: boolean; rolcreatedb: boolean; rolreplication: boolean; rolinherit: boolean;
+    }>(`
+      SELECT rolname, rolsuper, rolbypassrls, rolcanlogin, rolcreaterole, rolcreatedb, rolreplication, rolinherit
       FROM pg_roles WHERE rolname IN ('sultanix_app', 'sultanix_context_owner', 'sultanix_migrator') ORDER BY rolname
     `)
     expect(role.rows).toHaveLength(3)
@@ -243,12 +319,21 @@ describe('PostgreSQL tenant foundation migrations and signed RLS', () => {
       expect(item.rolsuper).toBe(false)
       expect(item.rolbypassrls).toBe(false)
       expect(item.rolcanlogin).toBe(false)
+      expect(item.rolcreaterole).toBe(false)
+      expect(item.rolcreatedb).toBe(false)
+      expect(item.rolreplication).toBe(false)
     }
+    expect(role.rows.find((item) => item.rolname === 'sultanix_migrator')?.rolinherit).toBe(false)
+    expect(role.rows.find((item) => item.rolname === 'sultanix_context_owner')?.rolinherit).toBe(false)
     const tables = await client.query<{ count: number }>(`
       SELECT count(*)::int AS count FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
       WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relrowsecurity AND c.relforcerowsecurity
     `)
     expect(tables.rows[0]?.count).toBe(14)
+    const temporarySchemaPrivilege = await client.query<{ context_owner_can_create: boolean }>(`
+      SELECT has_schema_privilege('sultanix_context_owner', 'sultanix', 'CREATE') AS context_owner_can_create
+    `)
+    expect(temporarySchemaPrivilege.rows[0]?.context_owner_can_create).toBe(false)
     const identityPrivileges = await client.query<{ has_select: boolean }>(`
       SELECT has_table_privilege('sultanix_app', 'public.users', 'SELECT')
         OR has_table_privilege('sultanix_app', 'public.user_identities', 'SELECT') AS has_select
@@ -263,6 +348,167 @@ describe('PostgreSQL tenant foundation migrations and signed RLS', () => {
       SELECT has_table_privilege('sultanix_app', 'sultanix.context_signing_keys', 'SELECT') AS allowed
     `)
     expect(signingKeyPrivileges.rows[0]?.allowed).toBe(false)
+  })
+
+  it('isolates the Better Auth runtime role and forced-RLS auth schema from tenant tables', async () => {
+    const authRole = await client.query<{
+      rolname: string; rolsuper: boolean; rolbypassrls: boolean; rolcanlogin: boolean;
+      rolcreaterole: boolean; rolcreatedb: boolean; rolreplication: boolean;
+    }>(`
+      SELECT rolname, rolsuper, rolbypassrls, rolcanlogin, rolcreaterole, rolcreatedb, rolreplication
+      FROM pg_roles WHERE rolname = 'sultanix_auth_app'
+    `)
+    expect(authRole.rows).toHaveLength(1)
+    expect(authRole.rows[0]).toMatchObject({
+      rolname: 'sultanix_auth_app', rolsuper: false, rolbypassrls: false, rolcanlogin: false,
+      rolcreaterole: false, rolcreatedb: false, rolreplication: false,
+    })
+
+    const protectedTables = await client.query<{ count: number }>(`
+      SELECT count(*)::int AS count FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = 'auth' AND c.relkind = 'r' AND c.relrowsecurity AND c.relforcerowsecurity
+    `)
+    expect(protectedTables.rows[0]?.count).toBe(5)
+
+    const ownership = await client.query<{
+      schema_owner: string
+      tables_owned_by_migrator: number
+    }>(`
+      SELECT n.nspowner::regrole::text AS schema_owner,
+        (SELECT count(*)::int FROM pg_class c
+         WHERE c.relnamespace = n.oid AND c.relkind = 'r'
+           AND c.relname IN ('user', 'account', 'session', 'verification', 'rateLimit')
+           AND c.relowner = 'sultanix_migrator'::regrole) AS tables_owned_by_migrator
+      FROM pg_namespace n WHERE n.nspname = 'auth'
+    `)
+    expect(ownership.rows[0]).toEqual({
+      schema_owner: 'sultanix_migrator',
+      tables_owned_by_migrator: 5,
+    })
+
+    const privileges = await client.query<{
+      auth_can_read_user: boolean
+      auth_can_write_account: boolean
+      auth_can_read_tenant: boolean
+      tenant_can_read_auth: boolean
+      auth_can_create_schema: boolean
+    }>(`
+      SELECT
+        has_table_privilege('sultanix_auth_app', 'auth.user', 'SELECT') AS auth_can_read_user,
+        has_table_privilege('sultanix_auth_app', 'auth.account', 'INSERT') AS auth_can_write_account,
+        has_table_privilege('sultanix_auth_app', 'public.users', 'SELECT')
+          OR has_table_privilege('sultanix_auth_app', 'public.customers', 'SELECT') AS auth_can_read_tenant,
+        has_table_privilege('sultanix_app', 'auth.user', 'SELECT')
+          OR has_table_privilege('sultanix_app', 'auth.account', 'SELECT') AS tenant_can_read_auth,
+        has_schema_privilege('sultanix_auth_app', 'auth', 'CREATE') AS auth_can_create_schema
+    `)
+    expect(privileges.rows[0]).toEqual({
+      auth_can_read_user: true,
+      auth_can_write_account: true,
+      auth_can_read_tenant: false,
+      tenant_can_read_auth: false,
+      auth_can_create_schema: false,
+    })
+
+    const crossRoleMembership = await client.query<{ member: boolean }>(`
+      SELECT pg_has_role('sultanix_auth_app', 'sultanix_app', 'MEMBER')
+        OR pg_has_role('sultanix_auth_app', 'sultanix_context_owner', 'MEMBER')
+        OR pg_has_role('sultanix_auth_app', 'sultanix_migrator', 'MEMBER')
+        OR pg_has_role('sultanix_app', 'sultanix_auth_app', 'MEMBER') AS member
+    `)
+    expect(crossRoleMembership.rows[0]?.member).toBe(false)
+
+    const runtimeLoginPaths = await client.query<{
+      auth_inherits_auth_group: boolean
+      auth_can_set_tenant: boolean
+      tenant_can_inherit_auth: boolean
+      tenant_can_set_auth: boolean
+    }>(`
+      SELECT
+        pg_has_role('sultanix_auth_login', 'sultanix_auth_app', 'USAGE') AS auth_inherits_auth_group,
+        pg_has_role('sultanix_auth_login', 'sultanix_app', 'MEMBER')
+          OR pg_has_role('sultanix_auth_login', 'sultanix_migrator', 'MEMBER')
+          OR pg_has_role('sultanix_auth_login', 'sultanix_context_owner', 'MEMBER') AS auth_can_set_tenant,
+        pg_has_role('sultanix_tenant_login', 'sultanix_auth_app', 'USAGE') AS tenant_can_inherit_auth,
+        pg_has_role('sultanix_tenant_login', 'sultanix_auth_app', 'MEMBER') AS tenant_can_set_auth
+    `)
+    expect(runtimeLoginPaths.rows[0]).toEqual({
+      auth_inherits_auth_group: true,
+      auth_can_set_tenant: false,
+      tenant_can_inherit_auth: false,
+      tenant_can_set_auth: false,
+    })
+    const runtimeMembershipOptions = await client.query<{
+      member_role: string; granted_role: string; admin_option: boolean; inherit_option: boolean; set_option: boolean;
+    }>(`
+      SELECT member.rolname AS member_role, granted.rolname AS granted_role,
+        m.admin_option, m.inherit_option, m.set_option
+      FROM pg_auth_members m
+      JOIN pg_roles member ON member.oid = m.member
+      JOIN pg_roles granted ON granted.oid = m.roleid
+      WHERE member.rolname IN ('sultanix_auth_login', 'sultanix_tenant_login')
+      ORDER BY member.rolname
+    `)
+    expect(runtimeMembershipOptions.rows).toEqual([
+      { member_role: 'sultanix_auth_login', granted_role: 'sultanix_auth_app', admin_option: false, inherit_option: true, set_option: false },
+      { member_role: 'sultanix_tenant_login', granted_role: 'sultanix_app', admin_option: false, inherit_option: true, set_option: false },
+    ])
+
+    await client.query('BEGIN')
+    await client.query('SET LOCAL ROLE sultanix_auth_app')
+    await expect(client.query('SELECT id FROM auth."user"')).resolves.toMatchObject({ rows: [] })
+    await expect(client.query('SELECT id FROM public.users')).rejects.toThrow()
+    await client.query('ROLLBACK')
+
+    await client.query('BEGIN')
+    await client.query('SET LOCAL ROLE sultanix_app')
+    await expect(client.query('SELECT id FROM auth."user"')).rejects.toThrow()
+    await client.query('ROLLBACK')
+  })
+
+  it('keeps tenant-group table and function ACLs on their explicit allowlists', async () => {
+    const relationPrivileges = await client.query<{ object_name: string; privileges: string[] }>(`
+      SELECT n.nspname || '.' || c.relname AS object_name,
+        ARRAY(SELECT p.privilege_name
+          FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER']::text[]) p(privilege_name)
+          WHERE has_table_privilege('sultanix_app', c.oid, p.privilege_name)
+          ORDER BY p.privilege_name) AS privileges
+      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname IN ('public', 'sultanix') AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+    `)
+    const privilegeMap = new Map(relationPrivileges.rows.map((row) => [row.object_name, row.privileges]))
+    const dmlTables = [
+      'businesses', 'branches', 'roles', 'role_permissions', 'business_memberships',
+      'branch_memberships', 'customers', 'employees', 'inventory_items', 'financial_records',
+    ]
+    for (const table of dmlTables) {
+      expect(privilegeMap.get(`public.${table}`)).toEqual(['DELETE', 'INSERT', 'SELECT', 'UPDATE'])
+    }
+    expect(privilegeMap.get('public.audit_events')).toEqual(['INSERT', 'SELECT'])
+    for (const name of ['public.permissions', 'public.users', 'public.user_identities', 'sultanix.context_signing_keys']) {
+      expect(privilegeMap.get(name)).toEqual([])
+    }
+
+    const functionGrants = await client.query<{ object_name: string; grantor: string; privilege_type: string; is_grantable: boolean }>(`
+      SELECT n.nspname || '.' || p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')' AS object_name,
+        pg_get_userbyid(acl.grantor) AS grantor, acl.privilege_type, acl.is_grantable
+      FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+      CROSS JOIN LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) acl
+      WHERE n.nspname IN ('public', 'sultanix') AND acl.grantee = 'sultanix_app'::regrole
+      ORDER BY object_name
+    `)
+    expect(functionGrants.rows.map((row) => canonicalTenantFunctionAcl(
+      `${row.object_name}|${row.grantor}|${row.privilege_type}|${row.is_grantable}`,
+    ))).toEqual([
+      'sultanix.authorize_tenant_context(text, text, text)|sultanix_context_owner|EXECUTE|false',
+      'sultanix.context_claim(integer)|sultanix_migrator|EXECUTE|false',
+      'sultanix.context_valid()|sultanix_context_owner|EXECUTE|false',
+      'sultanix.current_branch_id()|sultanix_migrator|EXECUTE|false',
+      'sultanix.current_business_id()|sultanix_migrator|EXECUTE|false',
+      'sultanix.current_permission()|sultanix_migrator|EXECUTE|false',
+      'sultanix.current_user_id()|sultanix_context_owner|EXECUTE|false',
+      'sultanix.reject_audit_truncate()|sultanix_migrator|EXECUTE|false',
+    ])
   })
 
   it('stores provider subject references without passwords and restricts Viewer sensitive reads', async () => {

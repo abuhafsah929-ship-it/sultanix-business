@@ -8,11 +8,14 @@
     "preview": "vite preview --host 0.0.0.0",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
+    "postinstall": "node scripts/patch-drizzle-kit-cli.mjs",
     "db:generate": "drizzle-kit generate",
-    "db:migrate": "drizzle-kit migrate"
+    "db:verify-cli": "node scripts/verify-drizzle-kit-cli.mjs",
+    "db:migrate": "npm run db:verify-cli && node scripts/db-migrate.mjs"
   },
   "dependencies": {
     "@tanstack/react-start": "^1.170.0",
+    "better-auth": "1.7.29",
     "drizzle-orm": "^0.45.4",
     "lucide-react": "^1.84.0",
     "postgres": "^4.2.0",
@@ -26,7 +29,7 @@
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.2.0",
     "@vitejs/plugin-react": "^6.3.0",
-    "drizzle-kit": "^0.31.11",
+    "drizzle-kit": "0.31.11",
     "jsdom": "^26.1.0",
     "tailwindcss": "^4.3.5",
     "typescript": "~5.8.3",

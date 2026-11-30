@@ -1,12 +1,13 @@
 import { defineConfig } from 'drizzle-kit'
+import './scripts/drizzle-command-guard.mjs'
 
 export default defineConfig({
-  schema: './src/server/db/schema.ts',
+  schema: ['./src/server/db/schema.ts', './src/server/auth/schema.ts'],
   out: './drizzle',
   dialect: 'postgresql',
-  // Local, passwordless placeholder for generation only; migrate requires a reachable database.
+  // Migrations use only the explicitly separate migration connection. Generation is static.
   dbCredentials: {
-    url: process.env.DATABASE_URL ?? 'postgres://localhost:5432/sultanix_business',
+    url: process.env.MIGRATION_DATABASE_URL ?? 'postgres://localhost:5432/sultanix_business',
   },
   strict: true,
   verbose: true,

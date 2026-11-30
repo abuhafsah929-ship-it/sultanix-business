@@ -29,6 +29,13 @@
       "when": 1796046218293,
       "tag": "0003_restrict-global-identity-tables",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1796049865065,
+      "tag": "0004_auth-isolated-storage",
+      "breakpoints": true
     }
   ]
 }

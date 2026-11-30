@@ -1,6 +1,15 @@
 -- Security hardening: signed, expiring DB capabilities and command-specific RLS.
 -- Provision sultanix_app, sultanix_context_owner, and sultanix_migrator before applying.
+-- sultanix_migrator must be NOINHERIT and a SET-eligible member of sultanix_context_owner.
 -- pgcrypto must be installed by the database administrator (or migration principal).
+DO $migration_guard$
+BEGIN
+  IF current_user <> 'sultanix_migrator' THEN
+    RAISE EXCEPTION 'Apply migrations only after SET ROLE sultanix_migrator';
+  END IF;
+END;
+$migration_guard$;
+--> statement-breakpoint
 CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public;
 --> statement-breakpoint
 DO $roles$
@@ -10,14 +19,19 @@ BEGIN
      OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'sultanix_migrator') THEN
     RAISE EXCEPTION 'Provision sultanix_app, sultanix_context_owner, and sultanix_migrator before migrations';
   END IF;
-  IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'sultanix_app' AND (rolsuper OR rolbypassrls OR rolcanlogin)) THEN
-    RAISE EXCEPTION 'sultanix_app must be NOLOGIN, NOSUPERUSER, and NOBYPASSRLS';
+  IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'sultanix_app'
+    AND (rolsuper OR rolbypassrls OR rolcanlogin OR rolcreaterole OR rolcreatedb OR rolreplication)) THEN
+    RAISE EXCEPTION 'sultanix_app must be a restricted NOLOGIN/NOSUPERUSER/NOBYPASSRLS group without role-management or replication attributes';
   END IF;
-  IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'sultanix_context_owner' AND (rolsuper OR rolbypassrls OR rolcanlogin)) THEN
-    RAISE EXCEPTION 'sultanix_context_owner must be NOLOGIN, NOSUPERUSER, and NOBYPASSRLS';
+  IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'sultanix_context_owner'
+    AND (rolsuper OR rolbypassrls OR rolcanlogin OR rolinherit OR rolcreaterole OR rolcreatedb OR rolreplication)) THEN
+    RAISE EXCEPTION 'sultanix_context_owner must be a restricted NOLOGIN/NOINHERIT/NOSUPERUSER/NOBYPASSRLS owner without role-management or replication attributes';
   END IF;
-  IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'sultanix_migrator' AND (rolsuper OR rolbypassrls OR rolcanlogin)) THEN
-    RAISE EXCEPTION 'sultanix_migrator must be NOLOGIN, NOSUPERUSER, and NOBYPASSRLS';
+  IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'sultanix_migrator' AND (rolsuper OR rolbypassrls OR rolcanlogin OR rolinherit OR rolcreaterole OR rolcreatedb OR rolreplication)) THEN
+    RAISE EXCEPTION 'sultanix_migrator must be NOLOGIN, NOSUPERUSER, NOBYPASSRLS, and lack role-management/replication attributes';
+  END IF;
+  IF NOT pg_catalog.pg_has_role('sultanix_migrator', 'sultanix_context_owner', 'MEMBER') THEN
+    RAISE EXCEPTION 'sultanix_migrator must be able to SET ROLE sultanix_context_owner for SECURITY DEFINER ownership transfers';
   END IF;
   IF pg_catalog.pg_has_role('sultanix_app', 'sultanix_context_owner', 'MEMBER')
      OR pg_catalog.pg_has_role('sultanix_app', 'sultanix_migrator', 'MEMBER') THEN
@@ -548,6 +562,10 @@ REVOKE ALL ON FUNCTION sultanix.context_claim(integer), sultanix.context_valid()
 --> statement-breakpoint
 REVOKE ALL ON FUNCTION sultanix.authorize_tenant_context(text, text, text) FROM PUBLIC;
 --> statement-breakpoint
+-- Temporary schema DDL privilege is required to transfer the SECURITY DEFINER
+-- function ownership below; remove it immediately after those transfers.
+GRANT USAGE, CREATE ON SCHEMA sultanix TO sultanix_context_owner;
+--> statement-breakpoint
 REVOKE ALL ON FUNCTION
   sultanix.trusted_maintenance_session(), sultanix.context_actor_role_id(),
   sultanix.context_actor_has_permission(text), sultanix.context_actor_is_owner(),
@@ -584,13 +602,17 @@ ALTER FUNCTION sultanix.guard_business_membership_write() OWNER TO sultanix_cont
 --> statement-breakpoint
 ALTER FUNCTION sultanix.guard_branch_membership_write() OWNER TO sultanix_context_owner;
 --> statement-breakpoint
+REVOKE CREATE ON SCHEMA sultanix FROM sultanix_context_owner;
+--> statement-breakpoint
 GRANT USAGE ON SCHEMA public, sultanix TO sultanix_app, sultanix_context_owner;
 --> statement-breakpoint
 GRANT SELECT ON sultanix.context_signing_keys TO sultanix_context_owner;
 --> statement-breakpoint
-GRANT EXECUTE ON FUNCTION sultanix.context_claim(integer), sultanix.context_valid(),
+-- The context owner already owns context_valid/current_user_id, so their
+-- EXECUTE privileges are implicit; grant only the functions still owned here.
+GRANT EXECUTE ON FUNCTION sultanix.context_claim(integer),
   sultanix.current_business_id(), sultanix.current_branch_id(),
-  sultanix.current_user_id(), sultanix.current_permission() TO sultanix_context_owner;
+  sultanix.current_permission() TO sultanix_context_owner;
 --> statement-breakpoint
 GRANT SELECT ON public.users, public.user_identities, public.business_memberships,
   public.branches, public.branch_memberships, public.roles, public.role_permissions
@@ -683,155 +705,155 @@ DROP POLICY IF EXISTS audit_events_tenant_select ON public.audit_events;
 DROP POLICY IF EXISTS audit_events_tenant_insert ON public.audit_events;
 --> statement-breakpoint
 
-CREATE POLICY businesses_read ON public.businesses FOR SELECT
+CREATE POLICY businesses_read ON public.businesses FOR SELECT TO sultanix_app
   USING (sultanix.context_valid() AND id = sultanix.current_business_id() AND sultanix.current_permission() = 'business.read');
 --> statement-breakpoint
-CREATE POLICY businesses_insert ON public.businesses FOR INSERT
+CREATE POLICY businesses_insert ON public.businesses FOR INSERT TO sultanix_app
   WITH CHECK (sultanix.context_valid() AND id = sultanix.current_business_id() AND sultanix.current_permission() = 'business.manage');
 --> statement-breakpoint
-CREATE POLICY businesses_update ON public.businesses FOR UPDATE
+CREATE POLICY businesses_update ON public.businesses FOR UPDATE TO sultanix_app
   USING (sultanix.context_valid() AND id = sultanix.current_business_id() AND sultanix.current_permission() = 'business.manage')
   WITH CHECK (sultanix.context_valid() AND id = sultanix.current_business_id() AND sultanix.current_permission() = 'business.manage');
 --> statement-breakpoint
-CREATE POLICY businesses_delete ON public.businesses FOR DELETE
+CREATE POLICY businesses_delete ON public.businesses FOR DELETE TO sultanix_app
   USING (sultanix.context_valid() AND id = sultanix.current_business_id() AND sultanix.current_permission() = 'business.manage');
 --> statement-breakpoint
 
-CREATE POLICY branches_read ON public.branches FOR SELECT
+CREATE POLICY branches_read ON public.branches FOR SELECT TO sultanix_app
   USING (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND id = sultanix.current_branch_id() AND sultanix.current_permission() = 'branch.read');
 --> statement-breakpoint
-CREATE POLICY branches_insert ON public.branches FOR INSERT
+CREATE POLICY branches_insert ON public.branches FOR INSERT TO sultanix_app
   WITH CHECK (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND sultanix.current_permission() = 'branch.manage');
 --> statement-breakpoint
-CREATE POLICY branches_update ON public.branches FOR UPDATE
+CREATE POLICY branches_update ON public.branches FOR UPDATE TO sultanix_app
   USING (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND sultanix.current_permission() = 'branch.manage')
   WITH CHECK (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND sultanix.current_permission() = 'branch.manage');
 --> statement-breakpoint
-CREATE POLICY branches_delete ON public.branches FOR DELETE
+CREATE POLICY branches_delete ON public.branches FOR DELETE TO sultanix_app
   USING (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND sultanix.current_permission() = 'branch.manage');
 --> statement-breakpoint
 
-CREATE POLICY roles_read ON public.roles FOR SELECT
+CREATE POLICY roles_read ON public.roles FOR SELECT TO sultanix_app
   USING (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND sultanix.current_permission() = 'roles.manage');
 --> statement-breakpoint
-CREATE POLICY roles_insert ON public.roles FOR INSERT
+CREATE POLICY roles_insert ON public.roles FOR INSERT TO sultanix_app
   WITH CHECK (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND sultanix.current_permission() = 'roles.manage');
 --> statement-breakpoint
-CREATE POLICY roles_update ON public.roles FOR UPDATE
+CREATE POLICY roles_update ON public.roles FOR UPDATE TO sultanix_app
   USING (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND sultanix.current_permission() = 'roles.manage')
   WITH CHECK (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND sultanix.current_permission() = 'roles.manage');
 --> statement-breakpoint
-CREATE POLICY roles_delete ON public.roles FOR DELETE
+CREATE POLICY roles_delete ON public.roles FOR DELETE TO sultanix_app
   USING (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND sultanix.current_permission() = 'roles.manage');
 --> statement-breakpoint
 
-CREATE POLICY business_memberships_read ON public.business_memberships FOR SELECT
+CREATE POLICY business_memberships_read ON public.business_memberships FOR SELECT TO sultanix_app
   USING (sultanix.context_valid() AND business_id = sultanix.current_business_id()
     AND sultanix.current_permission() IN ('membership.read', 'membership.manage'));
 --> statement-breakpoint
-CREATE POLICY business_memberships_insert ON public.business_memberships FOR INSERT
+CREATE POLICY business_memberships_insert ON public.business_memberships FOR INSERT TO sultanix_app
   WITH CHECK (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND sultanix.current_permission() = 'membership.manage');
 --> statement-breakpoint
-CREATE POLICY business_memberships_update ON public.business_memberships FOR UPDATE
+CREATE POLICY business_memberships_update ON public.business_memberships FOR UPDATE TO sultanix_app
   USING (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND sultanix.current_permission() = 'membership.manage')
   WITH CHECK (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND sultanix.current_permission() = 'membership.manage');
 --> statement-breakpoint
-CREATE POLICY business_memberships_delete ON public.business_memberships FOR DELETE
+CREATE POLICY business_memberships_delete ON public.business_memberships FOR DELETE TO sultanix_app
   USING (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND sultanix.current_permission() = 'membership.manage');
 --> statement-breakpoint
 
-CREATE POLICY branch_memberships_read ON public.branch_memberships FOR SELECT
+CREATE POLICY branch_memberships_read ON public.branch_memberships FOR SELECT TO sultanix_app
   USING (sultanix.context_valid() AND business_id = sultanix.current_business_id()
     AND branch_id = sultanix.current_branch_id()
     AND sultanix.current_permission() IN ('membership.read', 'membership.manage'));
 --> statement-breakpoint
-CREATE POLICY branch_memberships_insert ON public.branch_memberships FOR INSERT
+CREATE POLICY branch_memberships_insert ON public.branch_memberships FOR INSERT TO sultanix_app
   WITH CHECK (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND branch_id = sultanix.current_branch_id() AND sultanix.current_permission() = 'membership.manage');
 --> statement-breakpoint
-CREATE POLICY branch_memberships_update ON public.branch_memberships FOR UPDATE
+CREATE POLICY branch_memberships_update ON public.branch_memberships FOR UPDATE TO sultanix_app
   USING (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND branch_id = sultanix.current_branch_id() AND sultanix.current_permission() = 'membership.manage')
   WITH CHECK (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND branch_id = sultanix.current_branch_id() AND sultanix.current_permission() = 'membership.manage');
 --> statement-breakpoint
-CREATE POLICY branch_memberships_delete ON public.branch_memberships FOR DELETE
+CREATE POLICY branch_memberships_delete ON public.branch_memberships FOR DELETE TO sultanix_app
   USING (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND branch_id = sultanix.current_branch_id() AND sultanix.current_permission() = 'membership.manage');
 --> statement-breakpoint
 
-CREATE POLICY role_permissions_read ON public.role_permissions FOR SELECT
+CREATE POLICY role_permissions_read ON public.role_permissions FOR SELECT TO sultanix_app
   USING (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND sultanix.current_permission() = 'roles.manage');
 --> statement-breakpoint
-CREATE POLICY role_permissions_insert ON public.role_permissions FOR INSERT
+CREATE POLICY role_permissions_insert ON public.role_permissions FOR INSERT TO sultanix_app
   WITH CHECK (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND sultanix.current_permission() = 'roles.manage');
 --> statement-breakpoint
-CREATE POLICY role_permissions_update ON public.role_permissions FOR UPDATE
+CREATE POLICY role_permissions_update ON public.role_permissions FOR UPDATE TO sultanix_app
   USING (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND sultanix.current_permission() = 'roles.manage')
   WITH CHECK (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND sultanix.current_permission() = 'roles.manage');
 --> statement-breakpoint
-CREATE POLICY role_permissions_delete ON public.role_permissions FOR DELETE
+CREATE POLICY role_permissions_delete ON public.role_permissions FOR DELETE TO sultanix_app
   USING (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND sultanix.current_permission() = 'roles.manage');
 --> statement-breakpoint
 
-CREATE POLICY customers_read ON public.customers FOR SELECT
+CREATE POLICY customers_read ON public.customers FOR SELECT TO sultanix_app
   USING (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND branch_id = sultanix.current_branch_id() AND sultanix.current_permission() = 'customers.read');
 --> statement-breakpoint
-CREATE POLICY customers_insert ON public.customers FOR INSERT
+CREATE POLICY customers_insert ON public.customers FOR INSERT TO sultanix_app
   WITH CHECK (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND branch_id = sultanix.current_branch_id() AND sultanix.current_permission() = 'customers.write');
 --> statement-breakpoint
-CREATE POLICY customers_update ON public.customers FOR UPDATE
+CREATE POLICY customers_update ON public.customers FOR UPDATE TO sultanix_app
   USING (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND branch_id = sultanix.current_branch_id() AND sultanix.current_permission() = 'customers.write')
   WITH CHECK (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND branch_id = sultanix.current_branch_id() AND sultanix.current_permission() = 'customers.write');
 --> statement-breakpoint
-CREATE POLICY customers_delete ON public.customers FOR DELETE
+CREATE POLICY customers_delete ON public.customers FOR DELETE TO sultanix_app
   USING (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND branch_id = sultanix.current_branch_id() AND sultanix.current_permission() = 'customers.write');
 --> statement-breakpoint
 
-CREATE POLICY employees_read ON public.employees FOR SELECT
+CREATE POLICY employees_read ON public.employees FOR SELECT TO sultanix_app
   USING (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND branch_id = sultanix.current_branch_id() AND sultanix.current_permission() = 'employees.read');
 --> statement-breakpoint
-CREATE POLICY employees_insert ON public.employees FOR INSERT
+CREATE POLICY employees_insert ON public.employees FOR INSERT TO sultanix_app
   WITH CHECK (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND branch_id = sultanix.current_branch_id() AND sultanix.current_permission() = 'employees.write');
 --> statement-breakpoint
-CREATE POLICY employees_update ON public.employees FOR UPDATE
+CREATE POLICY employees_update ON public.employees FOR UPDATE TO sultanix_app
   USING (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND branch_id = sultanix.current_branch_id() AND sultanix.current_permission() = 'employees.write')
   WITH CHECK (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND branch_id = sultanix.current_branch_id() AND sultanix.current_permission() = 'employees.write');
 --> statement-breakpoint
-CREATE POLICY employees_delete ON public.employees FOR DELETE
+CREATE POLICY employees_delete ON public.employees FOR DELETE TO sultanix_app
   USING (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND branch_id = sultanix.current_branch_id() AND sultanix.current_permission() = 'employees.write');
 --> statement-breakpoint
 
-CREATE POLICY inventory_read ON public.inventory_items FOR SELECT
+CREATE POLICY inventory_read ON public.inventory_items FOR SELECT TO sultanix_app
   USING (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND branch_id = sultanix.current_branch_id() AND sultanix.current_permission() = 'inventory.read');
 --> statement-breakpoint
-CREATE POLICY inventory_insert ON public.inventory_items FOR INSERT
+CREATE POLICY inventory_insert ON public.inventory_items FOR INSERT TO sultanix_app
   WITH CHECK (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND branch_id = sultanix.current_branch_id() AND sultanix.current_permission() = 'inventory.write');
 --> statement-breakpoint
-CREATE POLICY inventory_update ON public.inventory_items FOR UPDATE
+CREATE POLICY inventory_update ON public.inventory_items FOR UPDATE TO sultanix_app
   USING (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND branch_id = sultanix.current_branch_id() AND sultanix.current_permission() = 'inventory.write')
   WITH CHECK (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND branch_id = sultanix.current_branch_id() AND sultanix.current_permission() = 'inventory.write');
 --> statement-breakpoint
-CREATE POLICY inventory_delete ON public.inventory_items FOR DELETE
+CREATE POLICY inventory_delete ON public.inventory_items FOR DELETE TO sultanix_app
   USING (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND branch_id = sultanix.current_branch_id() AND sultanix.current_permission() = 'inventory.write');
 --> statement-breakpoint
 
-CREATE POLICY finance_read ON public.financial_records FOR SELECT
+CREATE POLICY finance_read ON public.financial_records FOR SELECT TO sultanix_app
   USING (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND branch_id = sultanix.current_branch_id() AND sultanix.current_permission() = 'finance.read');
 --> statement-breakpoint
-CREATE POLICY finance_insert ON public.financial_records FOR INSERT
+CREATE POLICY finance_insert ON public.financial_records FOR INSERT TO sultanix_app
   WITH CHECK (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND branch_id = sultanix.current_branch_id() AND sultanix.current_permission() = 'finance.write');
 --> statement-breakpoint
-CREATE POLICY finance_update ON public.financial_records FOR UPDATE
+CREATE POLICY finance_update ON public.financial_records FOR UPDATE TO sultanix_app
   USING (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND branch_id = sultanix.current_branch_id() AND sultanix.current_permission() = 'finance.write')
   WITH CHECK (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND branch_id = sultanix.current_branch_id() AND sultanix.current_permission() = 'finance.write');
 --> statement-breakpoint
-CREATE POLICY finance_delete ON public.financial_records FOR DELETE
+CREATE POLICY finance_delete ON public.financial_records FOR DELETE TO sultanix_app
   USING (sultanix.context_valid() AND business_id = sultanix.current_business_id() AND branch_id = sultanix.current_branch_id() AND sultanix.current_permission() = 'finance.write');
 --> statement-breakpoint
 
-CREATE POLICY audit_events_read ON public.audit_events FOR SELECT
+CREATE POLICY audit_events_read ON public.audit_events FOR SELECT TO sultanix_app
   USING (sultanix.context_valid() AND business_id = sultanix.current_business_id()
     AND (branch_id IS NULL OR branch_id = sultanix.current_branch_id())
     AND sultanix.current_permission() = 'audit.read');
 --> statement-breakpoint
-CREATE POLICY audit_events_insert ON public.audit_events FOR INSERT
+CREATE POLICY audit_events_insert ON public.audit_events FOR INSERT TO sultanix_app
   WITH CHECK (sultanix.context_valid() AND business_id = sultanix.current_business_id()
     AND (branch_id IS NULL OR branch_id = sultanix.current_branch_id())
     AND actor_user_id = sultanix.current_user_id()
@@ -862,10 +884,18 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON public.businesses, public.branches, publ
 --> statement-breakpoint
 GRANT SELECT, INSERT ON public.audit_events TO sultanix_app;
 --> statement-breakpoint
-GRANT EXECUTE ON FUNCTION sultanix.context_claim(integer), sultanix.context_valid(),
+GRANT EXECUTE ON FUNCTION sultanix.context_claim(integer),
   sultanix.current_business_id(), sultanix.current_branch_id(),
-  sultanix.current_user_id(), sultanix.current_permission(),
+  sultanix.current_permission() TO sultanix_app;
+--> statement-breakpoint
+SET ROLE sultanix_context_owner;
+--> statement-breakpoint
+GRANT EXECUTE ON FUNCTION sultanix.context_valid(), sultanix.current_user_id(),
   sultanix.authorize_tenant_context(text, text, text) TO sultanix_app;
+--> statement-breakpoint
+RESET ROLE;
+--> statement-breakpoint
+SET ROLE sultanix_migrator;
 --> statement-breakpoint
 REVOKE ALL ON FUNCTION sultanix.reject_audit_event_mutation() FROM PUBLIC;
 --> statement-breakpoint

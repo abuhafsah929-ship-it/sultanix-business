@@ -1,3 +1,13 @@
+-- Every migration must execute after the approved runner has assumed the
+-- restricted, non-login migration owner role.
+DO $migration_guard$
+BEGIN
+  IF current_user <> 'sultanix_migrator' THEN
+    RAISE EXCEPTION 'Apply migrations only after SET ROLE sultanix_migrator';
+  END IF;
+END;
+$migration_guard$;
+--> statement-breakpoint
 CREATE TYPE "public"."branch_status" AS ENUM('active', 'inactive');--> statement-breakpoint
 CREATE TYPE "public"."financial_record_type" AS ENUM('income', 'expense', 'transfer');--> statement-breakpoint
 CREATE TYPE "public"."membership_status" AS ENUM('active', 'suspended', 'revoked');--> statement-breakpoint

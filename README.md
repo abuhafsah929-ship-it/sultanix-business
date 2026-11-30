@@ -10,8 +10,9 @@ A responsive, English-first foundation for a multi-business, multi-branch manage
 - `npm test` — run the automated unit tests
 - `npm run typecheck` — check TypeScript
 - `npm run build` — create a production build
-- `npm run db:generate` — generate a Drizzle SQL migration from the typed schema
-- `DATABASE_URL=... npm run db:migrate` — apply migrations to a reachable PostgreSQL database
+- `npm run db:generate` — generate a Drizzle SQL migration from the typed schema (does not connect to a database)
+- `npm run db:verify-cli` — verify the pinned npm Drizzle CLI patch before migration
+- `npm run db:migrate` — apply migrations using the separate `MIGRATION_DATABASE_URL` (never a runtime URL); CLI verification runs first
 
 ## Product foundation
 
