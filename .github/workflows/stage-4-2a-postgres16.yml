@@ -1,0 +1,49 @@
+name: Stage 4.2A PostgreSQL 16 security validation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  postgres16-security:
+    name: Disposable PostgreSQL 16 security validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Official Node image; the job container shares only its private Actions
+    # service network with PostgreSQL. No database port is published to the host.
+    container:
+      image: node:22-bookworm
+    services:
+      postgres:
+        # Official Docker Library PostgreSQL image, pinned to the 16 major line.
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_DB: postgres
+          # Per-run synthetic bootstrap credential; no repository secret is used.
+          POSTGRES_PASSWORD: ${{ format('stage42a-{0}-{1}-{2}', github.run_id, github.run_attempt, github.run_number) }}
+          POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+        options: >-
+          --health-cmd "pg_isready -U postgres -d postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - name: Checkout source (actions/checkout v4.2.2, verified commit)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Install locked Node dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Run unit and synthetic regression suite
+        run: npm test -- --reporter=dot
+
+      - name: Provision and verify isolated real PostgreSQL 16
+        env:
+          # Run-scoped value passed only to this disposable job; masked by the harness.
+          STAGE42A_ADMIN_PASSWORD: ${{ format('stage42a-{0}-{1}-{2}', github.run_id, github.run_attempt, github.run_number) }}
+        run: node scripts/stage-4-2a-postgres16.mjs
