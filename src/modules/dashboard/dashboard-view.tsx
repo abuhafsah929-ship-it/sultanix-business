@@ -22,7 +22,7 @@ export function DashboardView() {
     <div className="dashboard-page">
       <div className="sample-data-note" role="note">
         <span className="sample-note-dot" />
-        <span><strong>Sample workspace</strong><span className="sample-note-separator">·</span> Illustrative data only — no real customers or transactions</span>
+        <span><strong>Sample workspace</strong><span className="sample-note-separator">·</span> Illustrative figures only — not scoped to the selected business or branch</span>
       </div>
 
       <section className="page-heading">

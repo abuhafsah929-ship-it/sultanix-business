@@ -1,4 +1,5 @@
 import { createRootRoute, HeadContent, Outlet, Scripts } from '@tanstack/react-router'
+import { BusinessWorkspaceProvider } from '../business/business-workspace-context'
 import type { ReactNode } from 'react'
 import appCss from '../styles.css?url'
 import { directionForLocale } from '../i18n/direction'
@@ -27,9 +28,11 @@ export const Route = createRootRoute({
 
 function RootComponent() {
   return (
-    <RootDocument>
-      <Outlet />
-    </RootDocument>
+    <BusinessWorkspaceProvider>
+      <RootDocument>
+        <Outlet />
+      </RootDocument>
+    </BusinessWorkspaceProvider>
   )
 }
 

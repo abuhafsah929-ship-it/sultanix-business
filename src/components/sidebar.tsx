@@ -1,5 +1,5 @@
 import { Link } from '@tanstack/react-router'
-import { ArrowUpRight, CircleHelp, PanelLeftClose } from 'lucide-react'
+import { ArrowUpRight, Building2, CircleHelp, PanelLeftClose } from 'lucide-react'
 import { businessModules, overviewNavigation } from '../modules/registry'
 import { Brand } from './brand'
 
@@ -50,6 +50,10 @@ export function Sidebar({ mobileOpen, onClose }: SidebarProps) {
 
         <div className="sidebar-bottom">
           <div className="sidebar-bottom-rule" />
+          <Link to="/businesses" className="nav-link" activeOptions={{ exact: true }} activeProps={{ className: 'nav-link is-active' }} onClick={onClose}>
+            <Building2 size={18} strokeWidth={1.8} />
+            <span>Business & branches</span>
+          </Link>
           {businessModules.filter((module) => module.group === 'administration').map((module) => (
             <Link key={module.id} to="/$module" params={{ module: module.id }} className="nav-link" activeProps={{ className: 'nav-link is-active' }} onClick={onClose}>
               <module.icon size={18} strokeWidth={1.8} />
