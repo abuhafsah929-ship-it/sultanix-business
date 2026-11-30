@@ -1,5 +1,6 @@
 name: Stage 4.2A PostgreSQL 16 security validation
 
+# Keep automatic pushes limited to validating this workflow on its dedicated branch.
 on:
   workflow_dispatch:
   push:
