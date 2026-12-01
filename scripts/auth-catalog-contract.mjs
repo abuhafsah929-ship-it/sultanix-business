@@ -230,7 +230,8 @@ export function assertMigrationLoginMembershipPaths(rows, migrationLogin) {
   if (rows.length !== expectedPaths.length) {
     throw new Error('Migration LOGIN must have exactly the direct migrator membership and approved transitive context-owner path.')
   }
-  if (rows.some((row) => typeof row.membership_path !== 'string'
+  if (rows.some((row) => row === null || typeof row !== 'object' || Array.isArray(row)
+    || typeof row.membership_path !== 'string'
     || typeof row.reachable_role !== 'string'
     || typeof row.inherit_path !== 'boolean'
     || typeof row.set_path !== 'boolean'

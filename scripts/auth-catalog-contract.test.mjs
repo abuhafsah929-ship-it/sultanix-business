@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { createDiagnostics, DIAGNOSTIC_ASSERTION, DIAGNOSTIC_PHASE } from './stage-4-2a-diagnostics.mjs'
 import {
   AUTH_EXPLICIT_INDEXES,
   AUTH_POLICIES,
@@ -174,6 +175,13 @@ describe('auth PostgreSQL catalog contract helpers', () => {
       set_path: true,
       admin_path: false,
     }], login)).toThrow(/exactly the direct migrator membership/)
+    expect(() => assertMigrationLoginMembershipPaths([paths[0], paths[0]], login))
+      .toThrow(/exactly the direct migrator membership/)
+    expect(() => assertMigrationLoginMembershipPaths([paths[0], null], login))
+      .toThrow(/catalog is incomplete/)
+    expect(() => assertMigrationLoginMembershipPaths([
+      paths[0], { ...paths[1], membership_path: `${login} -> sultanix_context_owner` },
+    ], login)).toThrow(/exactly the direct migrator membership/)
     expect(() => assertMigrationLoginMembershipPaths(paths.map((path) =>
       path.reachable_role === 'sultanix_migrator' ? { ...path, inherit_path: true } : path,
     ), login)).toThrow(/NOINHERIT/)
@@ -183,6 +191,36 @@ describe('auth PostgreSQL catalog contract helpers', () => {
     expect(() => assertMigrationLoginMembershipPaths(paths.map((path) =>
       path.reachable_role === 'sultanix_migrator' ? { ...path, admin_path: true } : path,
     ), login)).toThrow(/non-admin/)
+  })
+
+  it('reports migration-path failures without swallowing the fail-closed assertion', () => {
+    const output = []
+    const diagnostics = createDiagnostics({
+      stdout: { write: (line) => output.push(line) },
+      summaryPath: undefined,
+    })
+    const login = 'sultanix_stage42a_migration_login'
+    const approved = {
+      reachable_role: 'sultanix_migrator',
+      membership_path: `${login} -> sultanix_migrator`,
+      inherit_path: false,
+      set_path: true,
+      admin_path: false,
+    }
+    let continuedAfterFailure = false
+    diagnostics.startPhase(DIAGNOSTIC_PHASE.VERIFIER_MEMBERSHIPS,
+      DIAGNOSTIC_ASSERTION.VERIFIER_ROLE_MEMBERSHIPS)
+    try {
+      diagnostics.withAssertion(DIAGNOSTIC_ASSERTION.MIGRATION_LOGIN_PATHS,
+        () => assertMigrationLoginMembershipPaths([approved, approved], login))
+      continuedAfterFailure = true
+    } catch (error) {
+      diagnostics.fail(error)
+    }
+
+    expect(continuedAfterFailure).toBe(false)
+    expect(output.join('')).toContain('"event":"FAIL"')
+    expect(output.join('')).toContain('"assertion":"verifier.migration-login-paths"')
   })
 
   it('rejects unexpected incoming members and unsafe membership-edge options', () => {

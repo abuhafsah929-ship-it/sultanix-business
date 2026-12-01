@@ -3,6 +3,8 @@ import { describe, expect, it } from 'vitest'
 
 const workflow = readFileSync(new URL('../.github/workflows/stage-4-2a-postgres16.yml', import.meta.url), 'utf8')
 const harness = readFileSync(new URL('./stage-4-2a-postgres16.mjs', import.meta.url), 'utf8')
+const verifier = readFileSync(new URL('./verify-auth-runtime-role.mjs', import.meta.url), 'utf8')
+const diagnostics = readFileSync(new URL('./stage-4-2a-diagnostics.mjs', import.meta.url), 'utf8')
 
 function hasNarrowPushTrigger(source) {
   const lines = source.split(/\r?\n/)
@@ -61,6 +63,23 @@ describe('Stage 4.2A disposable PostgreSQL workflow contract', () => {
     expect(workflow).toMatch(/POSTGRES_PASSWORD:\s*\$\{\{\s*format\(/)
     expect(workflow).not.toMatch(/^\s+ports:/m)
     expect(workflow).toMatch(/POSTGRES_HOST_AUTH_METHOD/)
+  })
+
+  it('keeps diagnostics phase-specific, secret-safe, and fail-closed', () => {
+    expect(harness).toMatch(/DIAGNOSTIC_PHASE\.MIGRATIONS/)
+    expect(harness).toMatch(/DIAGNOSTIC_PHASE\.RUNTIME_CATALOG/)
+    expect(harness).toMatch(/stdio:\s*'ignore'/)
+    expect(harness).not.toMatch(/stdio:\s*'inherit'/)
+    expect(harness).not.toMatch(/::add-mask::/)
+    expect(harness).toMatch(/process\.exitCode\s*=\s*childProcessExitCode\(error\)/)
+    expect(verifier).toMatch(/assertMigrationLoginMembershipPaths\(/)
+    expect(verifier).toMatch(/withAssertion\(DIAGNOSTIC_ASSERTION\.MIGRATION_LOGIN_PATHS/)
+    expect(verifier).toMatch(/process\.exitCode\s*=\s*1/)
+    expect(verifier).toMatch(/diagnostics\.fail\(error/)
+    expect(diagnostics).toMatch(/GITHUB_STEP_SUMMARY/)
+    expect(diagnostics).toMatch(/allowedPhases/)
+    expect(diagnostics).toMatch(/allowedAssertions/)
+    expect(diagnostics).not.toMatch(/error\.message|error\.stack/)
   })
 
   it('generates role credentials and the signing key in memory, then runs the guarded migration and live catalog audit', () => {

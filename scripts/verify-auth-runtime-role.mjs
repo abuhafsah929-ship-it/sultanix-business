@@ -1,4 +1,5 @@
 import postgres from 'postgres'
+import { createDiagnostics, DIAGNOSTIC_ASSERTION, DIAGNOSTIC_PHASE } from './stage-4-2a-diagnostics.mjs'
 import {
   AUTH_TABLES,
   assertAclEntries,
@@ -19,13 +20,12 @@ import {
   assertTenantRelationSecurity,
 } from './tenant-policy-contract.mjs'
 
-const env = {
-  auth: process.env.BETTER_AUTH_DATABASE_URL?.trim(),
-  tenant: process.env.DATABASE_URL?.trim(),
-  audit: process.env.AUTH_ROLE_AUDIT_DATABASE_URL?.trim(),
-}
-if (!env.auth || !env.tenant || !env.audit) {
-  throw new Error('Set BETTER_AUTH_DATABASE_URL, DATABASE_URL, and AUTH_ROLE_AUDIT_DATABASE_URL in a controlled secret environment.')
+const diagnostics = createDiagnostics()
+const connections = []
+function connect(url) {
+  const sql = postgres(url, { max: 1, connect_timeout: 10, idle_timeout: 5, prepare: false })
+  connections.push(sql)
+  return sql
 }
 
 function parsePostgresUrl(name, value) {
@@ -40,22 +40,29 @@ function parsePostgresUrl(name, value) {
   }
   return url
 }
-const authUrl = parsePostgresUrl('BETTER_AUTH_DATABASE_URL', env.auth)
-const tenantUrl = parsePostgresUrl('DATABASE_URL', env.tenant)
-const auditUrl = parsePostgresUrl('AUTH_ROLE_AUDIT_DATABASE_URL', env.audit)
-if (authUrl.username === tenantUrl.username || authUrl.username === auditUrl.username
-  || tenantUrl.username === auditUrl.username) {
-  throw new Error('Auth, tenant, and audit connections must use distinct login names.')
-}
-
-const connections = []
-function connect(url) {
-  const sql = postgres(url, { max: 1, connect_timeout: 10, idle_timeout: 5, prepare: false })
-  connections.push(sql)
-  return sql
-}
 
 try {
+  diagnostics.startPhase(DIAGNOSTIC_PHASE.VERIFIER_CONFIGURATION, DIAGNOSTIC_ASSERTION.VERIFIER_CONFIGURATION)
+  const env = {
+    auth: process.env.BETTER_AUTH_DATABASE_URL?.trim(),
+    tenant: process.env.DATABASE_URL?.trim(),
+    audit: process.env.AUTH_ROLE_AUDIT_DATABASE_URL?.trim(),
+  }
+  if (!env.auth || !env.tenant || !env.audit) {
+    throw diagnostics.tag(new Error('Required verifier database URLs are missing.'),
+      DIAGNOSTIC_ASSERTION.VERIFIER_CONFIGURATION)
+  }
+  const authUrl = parsePostgresUrl('BETTER_AUTH_DATABASE_URL', env.auth)
+  const tenantUrl = parsePostgresUrl('DATABASE_URL', env.tenant)
+  const auditUrl = parsePostgresUrl('AUTH_ROLE_AUDIT_DATABASE_URL', env.audit)
+  if (authUrl.username === tenantUrl.username || authUrl.username === auditUrl.username
+    || tenantUrl.username === auditUrl.username) {
+    throw diagnostics.tag(new Error('Runtime connections must use distinct login names.'),
+      DIAGNOSTIC_ASSERTION.VERIFIER_CONFIGURATION)
+  }
+  diagnostics.passPhase(DIAGNOSTIC_PHASE.VERIFIER_CONFIGURATION)
+
+  diagnostics.startPhase(DIAGNOSTIC_PHASE.VERIFIER_CONNECTIONS, DIAGNOSTIC_ASSERTION.VERIFIER_CONNECTIONS)
   const authDb = connect(env.auth)
   const tenantDb = connect(env.tenant)
   const auditDb = connect(env.audit)
@@ -97,6 +104,8 @@ try {
     || tenantSession.active_role !== tenantSession.login || auditSession.active_role !== auditSession.login) {
     throw new Error('Runtime URLs must use distinct login roles and must not start under SET ROLE.')
   }
+  diagnostics.passPhase(DIAGNOSTIC_PHASE.VERIFIER_CONNECTIONS)
+  diagnostics.startPhase(DIAGNOSTIC_PHASE.VERIFIER_MEMBERSHIPS, DIAGNOSTIC_ASSERTION.VERIFIER_ROLE_MEMBERSHIPS)
 
   const version16OrLater = auditSession.server_version_num >= 160000
   const membershipsFor = async (roleName) => {
@@ -237,11 +246,15 @@ try {
     membershipsFor('sultanix_context_owner'),
     membershipsFor(migrationLoginMembers[0].member_role),
   ])
-  assertMigrationLoginMembershipPaths(migrationLoginPaths, migrationLoginMembers[0].member_role)
+  diagnostics.withAssertion(DIAGNOSTIC_ASSERTION.MIGRATION_LOGIN_PATHS,
+    () => assertMigrationLoginMembershipPaths(migrationLoginPaths, migrationLoginMembers[0].member_role))
   assertNoRoleMembershipPaths(authGroupPaths, 'sultanix_auth_app')
   assertNoRoleMembershipPaths(tenantGroupPaths, 'sultanix_app')
   assertNoRoleMembershipPaths(contextOwnerPaths, 'sultanix_context_owner')
+  diagnostics.passPhase(DIAGNOSTIC_PHASE.VERIFIER_MEMBERSHIPS)
 
+  diagnostics.startPhase(DIAGNOSTIC_PHASE.VERIFIER_AUTH_CATALOG,
+    DIAGNOSTIC_ASSERTION.VERIFIER_AUTH_CATALOG)
   const authSchema = await auditDb`
     SELECT n.nspowner::regrole::text AS owner,
       has_schema_privilege(${authLogin.rolname}, n.oid, 'USAGE') AS can_use,
@@ -554,6 +567,9 @@ try {
     throw new Error('Tenant runtime login has access to the auth schema or its objects.')
   }
 
+  diagnostics.passPhase(DIAGNOSTIC_PHASE.VERIFIER_AUTH_CATALOG)
+  diagnostics.startPhase(DIAGNOSTIC_PHASE.VERIFIER_TENANT_CATALOG,
+    DIAGNOSTIC_ASSERTION.VERIFIER_TENANT_CATALOG)
   const tenantSchemas = await auditDb`
     SELECT 'schema'::text AS object_kind, n.nspname AS object_name, n.nspowner::regrole::text AS owner,
       has_schema_privilege(${tenantLogin.rolname}, n.oid, 'USAGE') AS login_usage,
@@ -676,11 +692,11 @@ try {
   `
   if (privilegedFunctions.length) throw new Error('Auth login can execute one or more tenant-schema functions.')
 
-  console.info('PASS: actual auth and tenant LOGIN roles, full membership paths, ownership, table ACLs, RLS, and tenant/auth separation verified.')
-  console.info(`Verified auth login ${authSession.login} and tenant login ${tenantSession.login}; no connection strings or secrets were printed.`)
+  diagnostics.passPhase(DIAGNOSTIC_PHASE.VERIFIER_TENANT_CATALOG)
+  console.info('PASS: Runtime-role catalog, ownership, ACL, RLS, policy, and function checks completed.')
 } catch (error) {
-  if (error instanceof Error && error.message.startsWith('PASS:')) throw error
-  throw new Error(`Auth runtime-role verification failed closed: ${error instanceof Error ? error.message : 'unknown verification error'}`)
+  diagnostics.fail(error, DIAGNOSTIC_ASSERTION.UNCLASSIFIED)
+  process.exitCode = 1
 } finally {
   await Promise.all(connections.map((sql) => sql.end({ timeout: 5 }).catch(() => undefined)))
 }
